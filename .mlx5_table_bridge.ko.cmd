@@ -1,0 +1,1 @@
+cmd_/root/zxm/mlx5_table_bridge/mlx5_table_bridge.ko := ld -r -m elf_x86_64  -z max-page-size=0x200000  --build-id  -T ./scripts/module-common.lds -o /root/zxm/mlx5_table_bridge/mlx5_table_bridge.ko /root/zxm/mlx5_table_bridge/mlx5_table_bridge.o /root/zxm/mlx5_table_bridge/mlx5_table_bridge.mod.o;  true
