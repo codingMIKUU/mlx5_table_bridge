@@ -31,16 +31,20 @@ struct user_table_info {
 
     void __user *level_table_addr;
     size_t  level_table_size;
+
+    void __user *idx_table_addr;
+    size_t  idx_table_size;
 };
 
 // 全局变量：存储映射后的内核地址（供mlx5_ib访问）
-static void *kernel_table, *level_kernel_table;
-static struct page **table_pages, **level_table_pages;
-static unsigned int nr_pages, level_nr_pages;
+static void *kernel_table, *level_kernel_table,*idx_kernel_table;
+static struct page **table_pages, **level_table_pages, **idx_table_pages;
+static unsigned int nr_pages, level_nr_pages, idx_nr_pages;
 
 // 声明mlx5_ib模块的注册函数（假设mlx5_ib导出了该符号）
 // 实际需根据mlx5_ib源码确认函数原型，此处为示例
-extern int mlx5_ib_register_external_table(void *table, size_t size,struct page** pages, void *level_table, size_t level_size,struct page** level_pages);
+extern int mlx5_ib_register_external_table(void *table, size_t size,struct page** pages, void *level_table, size_t level_size,struct page** level_pages,
+                                            void *idx_table, size_t idx_size,struct page** idx_pages);
 
 // IOCTL处理函数：核心逻辑实现
 static long bridge_ioctl(struct file *file, unsigned int cmd, unsigned long arg) {
@@ -76,6 +80,15 @@ static long bridge_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
         level_nr_pages = (info.level_table_size+PAGE_SIZE-1) / PAGE_SIZE;
         level_table_pages = kcalloc(level_nr_pages, sizeof(struct page *), GFP_KERNEL);
         if (!level_table_pages){
+            kfree(table_pages);
+            return -ENOMEM;
+        }
+
+        idx_nr_pages = (info.idx_table_size+PAGE_SIZE-1) / PAGE_SIZE;
+        idx_table_pages = kcalloc(idx_nr_pages, sizeof(struct page *), GFP_KERNEL);
+        if(!idx_table_pages){
+            kfree(table_pages);
+            kfree(level_table_pages);
             return -ENOMEM;
         }
 
@@ -109,6 +122,23 @@ static long bridge_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
             return ret;
         }
 
+        ret = get_user_pages(
+            (unsigned long)info.idx_table_addr,  // 用户态虚拟地址
+            idx_nr_pages,                        // 页数
+            FOLL_WRITE | FOLL_MLOCK,          // 可写+锁定内存不被换出
+            idx_table_pages,                     // 输出物理页列表
+            NULL
+        );
+
+        if(ret != idx_nr_pages){
+            ret = ret < 0 ? ret : -EFAULT;
+            put_user_pages(table_pages, nr_pages);
+            put_user_pages(level_table_pages, level_nr_pages);
+            kfree(table_pages);
+            kfree(level_table_pages);
+            return ret;
+        }
+
         // 5. 将物理页映射为内核连续虚拟地址
         kernel_table = vmap(table_pages, nr_pages, VM_MAP, PAGE_KERNEL);
         if (!kernel_table) {
@@ -127,13 +157,25 @@ static long bridge_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
             return -ENOMEM;
         }
 
+        idx_kernel_table = vmap(idx_table_pages, idx_nr_pages, VM_MAP, PAGE_KERNEL);
+        if(!idx_kernel_table){
+            vunmap(kernel_table);
+            put_user_pages(table_pages, nr_pages);
+            kfree(table_pages);
+            vunmap(level_kernel_table);
+            put_user_pages(level_table_pages, level_nr_pages);
+            kfree(level_table_pages);
+            return -ENOMEM;
+        }
+
 
         pr_info("用户态表映射成功：内核地址=%p,大小=%zu字节,0号元素：%d\n",
                kernel_table, info.table_size,*(uint32_t*)kernel_table);
 
         // 6. 将表传递给mlx5_ib模块
         if (mlx5_ib_register_external_table) {
-            ret = mlx5_ib_register_external_table(kernel_table, info.table_size,table_pages,level_kernel_table,info.level_table_size,level_table_pages);
+            ret = mlx5_ib_register_external_table(kernel_table, info.table_size,table_pages,
+                level_kernel_table,info.level_table_size,level_table_pages,idx_kernel_table,info.idx_table_size,idx_table_pages);
             if (ret) {
                 pr_err("向mlx5_ib注册表失败：%d\n", ret);
                 vunmap(kernel_table);
@@ -142,6 +184,9 @@ static long bridge_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
                 vunmap(level_kernel_table);
                 put_user_pages(level_table_pages, level_nr_pages);
                 kfree(level_table_pages);
+                vunmap(idx_kernel_table);
+                put_user_pages(idx_table_pages, idx_nr_pages);
+                kfree(idx_table_pages);
                 return ret;
             }
             pr_info("表已成功传递给mlx5_ib模块\n");
@@ -153,6 +198,9 @@ static long bridge_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
             vunmap(level_kernel_table);
             put_user_pages(level_table_pages, level_nr_pages);
             kfree(level_table_pages);
+            vunmap(idx_kernel_table);
+            put_user_pages(idx_table_pages, idx_nr_pages);
+            kfree(idx_table_pages);
             return -ENOSYS;
         }
 
