@@ -42,31 +42,24 @@ struct user_table_info
 {
     void *table_addr;
     void *level_table_addr;
-    void *idx_table_addr[NUM_USER_THREADS][NUM_SCHED];
-    void *hash_table_addr[NUM_USER_THREADS][NUM_SCHED];
+    void *xrc_table_addr;
 
     size_t level_table_size;
     size_t table_size;
-    size_t idx_table_size[NUM_USER_THREADS][NUM_SCHED];
-    size_t hash_table_size[NUM_USER_THREADS][NUM_SCHED];
+    size_t xrc_table_size;
 
-    int hash_table_entry_num_per_bucket;
+    size_t xrc_qp_num_per_srm;
 };
 
 // 全局变量：存储映射后的内核地址（供mlx5_ib访问）
-static void *kernel_table, *level_kernel_table, *idx_table[NUM_USER_THREADS][NUM_SCHED],
-    *hash_table[NUM_USER_THREADS][NUM_SCHED];
-static struct page **table_pages, **level_table_pages,
-    **idx_table_pages[NUM_USER_THREADS][NUM_SCHED], **hash_table_pages[NUM_USER_THREADS][NUM_SCHED];
-static unsigned int nr_pages, level_nr_pages, idx_nr_pages[NUM_USER_THREADS][NUM_SCHED],
-    hash_nr_pages[NUM_USER_THREADS][NUM_SCHED];
+static void *kernel_table, *level_kernel_table, *xrc_kernel_table;
+static struct page **table_pages, **level_table_pages, **xrc_table_pages;
+static unsigned int nr_pages, level_nr_pages, xrc_nr_pages;
 
 // 声明mlx5_ib模块的注册函数（假设mlx5_ib导出了该符号）
 // 实际需根据mlx5_ib源码确认函数原型，此处为示例
-extern int mlx5_ib_register_external_table(void *table, size_t size, struct page **pages, void *level_table, size_t level_size, struct page **level_pages,
-                                           void *idx_table[][NUM_SCHED], size_t idx_size, struct page **idx_pages[][NUM_SCHED],
-                                           void *hash_table[][NUM_SCHED], size_t hash_size, struct page **hash_pages[][NUM_SCHED],
-                                            int hash_table_entry_num_per_bucket);
+int mlx5_ib_register_external_table(void *table, size_t size, struct page **pages, void *level_table, size_t level_size, struct page **level_pages,
+                                           void *xrc_table, size_t xrc_size, struct page **xrc_pages, int xrc_qp_num_per_srm);
 
 // IOCTL处理函数：核心逻辑实现
 static long bridge_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -106,7 +99,7 @@ static long bridge_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
         if (!table_pages)
         {
             ret = -ENOMEM;
-            goto wqe_table_err0;
+            goto err;
         }
 
         // 4. 锁定用户态内存并获取物理页（关键步骤）
@@ -120,7 +113,7 @@ static long bridge_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
         {
             ret = ret < 0 ? ret : -EFAULT;
             pr_err("get user pages fault for wqe table\n");
-            goto wqe_table_err1;
+            goto err;
         }
 
         // 5. 将物理页映射为内核连续虚拟地址
@@ -128,7 +121,7 @@ static long bridge_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
         if (!kernel_table)
         {
             ret = -ENOMEM;
-            goto wqe_table_err2;
+            goto err;
         }
 
         // level table
@@ -137,7 +130,7 @@ static long bridge_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
         if (!level_table_pages)
         {
             ret = -ENOMEM;
-            goto level_table_err0;
+            goto err;
         }
 
         ret = get_user_pages(
@@ -150,116 +143,55 @@ static long bridge_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
         {
             pr_err("get user pages fault for level table\n");
             ret = ret < 0 ? ret : -EFAULT;
-            goto level_table_err1;
+            goto err;
         }
         level_kernel_table = vmap(level_table_pages, level_nr_pages, VM_MAP, PAGE_KERNEL);
         if (!level_kernel_table)
         {
             ret = -ENOMEM;
-            goto level_table_err2;
+            goto err;
         }
 
         pr_info("用户态表映射成功：内核地址=%p,大小=%zu字节,0号元素：%d\n",
                 kernel_table, info.table_size, *(uint32_t *)kernel_table);
 
-        // idx table
-        for(i = 0;i<NUM_USER_THREADS;i++){
-            for(j = 0;j<NUM_SCHED;j++){
-                if(info.idx_table_size[i][j] == 0)continue;
-                idx_nr_pages[i][j] = (info.idx_table_size[i][j]+PAGE_SIZE-1)/PAGE_SIZE;
-                idx_table_pages[i][j] = kcalloc(idx_nr_pages[i][j],sizeof(struct page*),GFP_KERNEL);
-                if(!idx_table_pages[i][j]){
-                    ret = -ENOMEM;
-                    goto idx_table_err0;
-                }
-            }
+        xrc_nr_pages = (info.xrc_table_size + PAGE_SIZE - 1) / PAGE_SIZE;
+        xrc_table_pages = kcalloc(xrc_nr_pages, sizeof(struct page *), GFP_KERNEL);
+        if(!xrc_table_pages){
+            ret = -ENOMEM;
+            pr_err("alloc xrc table pages failed\n");
+            goto err;
+        }
+        ret = get_user_pages(
+            (unsigned long)info.xrc_table_addr, // 用户态虚拟地址
+            xrc_nr_pages,                       // 页数
+            FOLL_WRITE | FOLL_MLOCK,              // 可写+锁定内存不被换出
+            xrc_table_pages,                    // 输出物理页列表
+            NULL);
+        if (ret != xrc_nr_pages){
+            pr_err("get user pages fault for xrc table\n");
+            ret = ret < 0 ? ret : -EFAULT;
+            goto err;
+        }
+        xrc_kernel_table = vmap(xrc_table_pages, xrc_nr_pages, VM_MAP, PAGE_KERNEL);
+        if(!xrc_kernel_table){
+            ret = -ENOMEM;
+            pr_err("vmap xrc table failed\n");
+            goto err;
         }
 
-        for(i = 0;i<NUM_USER_THREADS;i++){
-            for(j = 0;j<NUM_SCHED;j++){
-                if(info.idx_table_size[i][j] == 0)continue;
-                ret = get_user_pages(
-                    (unsigned long)info.idx_table_addr[i][j], // 用户态虚拟地址
-                    idx_nr_pages[i][j],                       // 页数
-                    FOLL_WRITE | FOLL_MLOCK,              // 可写+锁定内存不被换出
-                    idx_table_pages[i][j],                    // 输出物理页列表
-                    NULL);
-                if (ret != idx_nr_pages[i][j])
-                {
-                    pr_err("get user pages fault for idx table\n");
-                    ret = ret < 0 ? ret : -EFAULT;
-                    goto idx_table_err1;
-                }
-            }
-        }
-
-        for(i = 0;i<NUM_USER_THREADS;i++){
-            for(j = 0;j<NUM_SCHED;j++){
-                if(info.idx_table_size[i][j] == 0)continue;
-                idx_table[i][j] = vmap(idx_table_pages[i][j],idx_nr_pages[i][j],VM_MAP,PAGE_KERNEL);
-                if (!idx_table[i][j])
-                {
-                    ret = -ENOMEM;
-                    goto idx_table_err2;
-                }
-            }
-        }
-
-        //hash table
-        for(i= 0;i<NUM_USER_THREADS;i++){
-            for(j = 0;j<NUM_SCHED;j++){
-                if(info.hash_table_size[i][j] == 0)continue;
-                hash_nr_pages[i][j] = (info.hash_table_size[i][j]+PAGE_SIZE-1)/PAGE_SIZE;
-                hash_table_pages[i][j] = kcalloc(hash_nr_pages[i][j],sizeof(struct page*),GFP_KERNEL);
-                if(!hash_table_pages[i][j]){
-                    ret = -ENOMEM;
-                    goto hash_table_err0;
-                }
-            }
-        }
-
-        for(i = 0;i<NUM_USER_THREADS;i++){
-            for(j = 0;j<NUM_SCHED;j++){
-                if(info.hash_table_size[i][j] == 0)continue;
-                ret = get_user_pages(
-                    (unsigned long)info.hash_table_addr[i][j], // 用户态虚拟地址
-                    hash_nr_pages[i][j],                       // 页数
-                    FOLL_WRITE | FOLL_MLOCK,              // 可写+锁定内存不被换出
-                    hash_table_pages[i][j],                    // 输出物理页列表
-                    NULL);
-                if (ret != hash_nr_pages[i][j])
-                {
-                    pr_err("get user pages fault for hash table\n");
-                    ret = ret < 0 ? ret : -EFAULT;
-                    goto hash_table_err1;
-                }
-            }
-        }
-
-        for(i = 0;i<NUM_USER_THREADS;i++){
-            for(j = 0;j<NUM_SCHED;j++){
-                if(info.hash_table_size[i][j] == 0)continue;
-                hash_table[i][j] = vmap(hash_table_pages[i][j],hash_nr_pages[i][j],VM_MAP,PAGE_KERNEL);
-                if (!hash_table[i][j])
-                {
-                    ret = -ENOMEM;
-                    goto hash_table_err2;
-                }
-            }
-        }
+       
 
         // 6. 将表传递给mlx5_ib模块
         if (mlx5_ib_register_external_table)
         {
             ret = mlx5_ib_register_external_table(kernel_table, info.table_size, table_pages,
                                                     level_kernel_table, info.level_table_size, level_table_pages,
-                                                    idx_table, info.idx_table_size[0][0], idx_table_pages,
-                                                    hash_table,info.hash_table_size[0][0],hash_table_pages,
-                                                    info.hash_table_entry_num_per_bucket);
+                                                    xrc_kernel_table, info.xrc_table_size, xrc_table_pages, (int)info.xrc_qp_num_per_srm);
             if (ret)
             {
                 pr_err("向mlx5_ib注册表失败：%d\n", ret);
-                goto map_err;
+                goto err;
             }
             pr_info("表已成功传递给mlx5_ib模块\n");
         }
@@ -267,85 +199,12 @@ static long bridge_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
         {
             pr_err("mlx5_ib未导出mlx5_ib_register_external_table函数\n");
             ret = -ENOSYS;
-            goto map_err;
+            goto err;
         }
         return 0;
     }
 
-map_err:
-    i = NUM_USER_THREADS-1;
-    j = NUM_SCHED;
-
-hash_table_err2:
-    for(k = 0;k<=i;k++){
-        for(l = 0;l<j;l++){
-            if(info.hash_table_size[k][l] == 0)continue;
-            vunmap(hash_table[k][l]);
-        }
-    }    
-
-    i = NUM_USER_THREADS-1;
-    j = NUM_SCHED;
-
-hash_table_err1:
-    for(k = 0;k<=i;k++){
-        for(l = 0;l<j;l++){
-            if(info.hash_table_size[k][l] == 0)continue;
-            put_user_pages(hash_table_pages[k][l],hash_nr_pages[k][l]);
-        }
-    }    
-    i = NUM_USER_THREADS-1;
-    j = NUM_SCHED;   
-
-hash_table_err0:
-    for(k = 0;k<=i;k++){
-        for(l = 0;l<j;l++){
-            if(info.hash_table_size[k][l] == 0)continue;
-            kfree(hash_table_pages[k][l]);
-        }
-    }
-    i = NUM_USER_THREADS-1;
-    j = NUM_SCHED;
-
-idx_table_err2:
-    for(k = 0;k<=i;k++){
-        for(l = 0;l<j;l++){
-            if(info.idx_table_size[k][l] == 0)continue;
-            vunmap(idx_table[k][l]);
-        }
-    }    
-
-    i = NUM_USER_THREADS-1;
-    j = NUM_SCHED;
-
-idx_table_err1:
-    for(k = 0;k<=i;k++){
-        for(l = 0;l<j;l++){
-            if(info.idx_table_size[k][l] == 0)continue;
-            put_user_pages(idx_table_pages[k][l],idx_nr_pages[k][l]);
-        }
-    }    
-    i = NUM_USER_THREADS-1;
-    j = NUM_SCHED;
-idx_table_err0:
-    for(k = 0;k<=i;k++){
-        for(l = 0;l<j;l++){
-            if(info.idx_table_size[k][l] == 0)continue;
-            kfree(idx_table_pages[k][l]);
-        }
-    }
-    vunmap(level_kernel_table);
-level_table_err2:
-    put_user_pages(level_table_pages, level_nr_pages);
-level_table_err1:
-    kfree(level_table_pages);
-level_table_err0:
-    vunmap(kernel_table);
-wqe_table_err2:
-    put_user_pages(table_pages, nr_pages);
-wqe_table_err1:
-    kfree(table_pages);
-wqe_table_err0:
+err:
     return ret;
 }
 

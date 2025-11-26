@@ -35,7 +35,7 @@ __used __section(__versions) = {
 	{ 0xd2198226, "cdev_add" },
 	{ 0xb5739c63, "cdev_init" },
 	{ 0xe3ec2f2b, "alloc_chrdev_region" },
-	{ 0xaf8a9669, "mlx5_ib_register_external_table" },
+	{ 0xad2cc2d2, "mlx5_ib_register_external_table" },
 	{ 0xc5850110, "printk" },
 	{ 0xdecd0b29, "__stack_chk_fail" },
 	{ 0xb4de9a31, "vmap" },
@@ -43,9 +43,6 @@ __used __section(__versions) = {
 	{ 0x8a35b432, "sme_me_mask" },
 	{ 0x465ee3c5, "get_user_pages" },
 	{ 0x362ef408, "_copy_from_user" },
-	{ 0x37a0cba, "kfree" },
-	{ 0x3316f112, "put_user_pages" },
-	{ 0x94961283, "vunmap" },
 	{ 0xbdfb6dbb, "__fentry__" },
 	{ 0xeb233a45, "__kmalloc" },
 };
@@ -53,4 +50,4 @@ __used __section(__versions) = {
 MODULE_INFO(depends, "mlx5_ib");
 
 
-MODULE_INFO(srcversion, "88ED565EAFF5DB75A7447FE");
+MODULE_INFO(srcversion, "0AB0C6F52CFE422D66AE7E7");
