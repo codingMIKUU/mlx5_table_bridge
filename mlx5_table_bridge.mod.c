@@ -27,27 +27,30 @@ __used __section(__versions) = {
 	{ 0xa4b86400, "module_layout" },
 	{ 0xdfffad6, "no_llseek" },
 	{ 0xf6cb2bfb, "device_destroy" },
+	{ 0x999e8297, "vfree" },
+	{ 0x6091b333, "unregister_chrdev_region" },
+	{ 0x725a8218, "cdev_del" },
 	{ 0x74007fb7, "class_destroy" },
 	{ 0x8b58c8f8, "device_create" },
-	{ 0x725a8218, "cdev_del" },
 	{ 0xcaed4f8, "__class_create" },
-	{ 0x6091b333, "unregister_chrdev_region" },
 	{ 0xd2198226, "cdev_add" },
 	{ 0xb5739c63, "cdev_init" },
 	{ 0xe3ec2f2b, "alloc_chrdev_region" },
-	{ 0xad2cc2d2, "mlx5_ib_register_external_table" },
-	{ 0xc5850110, "printk" },
+	{ 0x5635a60a, "vmalloc_user" },
 	{ 0xdecd0b29, "__stack_chk_fail" },
-	{ 0xb4de9a31, "vmap" },
-	{ 0xd38cd261, "__default_kernel_pte_mask" },
-	{ 0x8a35b432, "sme_me_mask" },
-	{ 0x465ee3c5, "get_user_pages" },
+	{ 0xb44ad4b3, "_copy_to_user" },
+	{ 0xad2cc2d2, "mlx5_ib_register_external_table" },
 	{ 0x362ef408, "_copy_from_user" },
+	{ 0x409bcb62, "mutex_unlock" },
+	{ 0xfb578fc5, "memset" },
+	{ 0x2ab7989d, "mutex_lock" },
+	{ 0xbc7b947a, "remap_vmalloc_range" },
+	{ 0x9cb986f2, "vmalloc_base" },
+	{ 0xc5850110, "printk" },
 	{ 0xbdfb6dbb, "__fentry__" },
-	{ 0xeb233a45, "__kmalloc" },
 };
 
 MODULE_INFO(depends, "mlx5_ib");
 
 
-MODULE_INFO(srcversion, "0AB0C6F52CFE422D66AE7E7");
+MODULE_INFO(srcversion, "5C392AC0DAE01CCF916018F");

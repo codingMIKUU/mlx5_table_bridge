@@ -1,4 +1,3 @@
-
 #include <linux/module.h>
 #include <linux/fs.h>
 #include <linux/mm.h>
@@ -6,290 +5,450 @@
 #include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/slab.h>
+#include <linux/mutex.h>
+#include <linux/vmalloc.h>
+#include <linux/uaccess.h>
+#include <linux/types.h>
 #include "scheduler.h"
 
-// 模块信息
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Bridge module to pass user tables to mlx5_ib");
+MODULE_DESCRIPTION("Bridge module for kernel-managed SRM shared tables");
 MODULE_AUTHOR("Zxm");
 
-// 设备基本信息
 #define DEV_NAME "mlx5_table_bridge"
-#define DEV_MAJOR 0 // 动态分配主设备号
+#define DEV_MAJOR 0
+
+#define BRIDGE_IOCTL_MAGIC 'B'
+#define REG_TABLE_TO_MLX5 _IOW(BRIDGE_IOCTL_MAGIC, 0x01, struct user_table_info)
+#define ALLOC_APP_TABLE _IOWR(BRIDGE_IOCTL_MAGIC, 0x02, struct app_table_alloc_req)
+
+#define SRM_AUTO_APP_ID 0xffffffffU
+#define MAX_SRM_APPS MAX_SRM_APPS_NUM
+#define KERN_MAX_USER_THREADS MAX_USER_THREADS_NUM
+
+#define MMAP_WQE_OFFSET   (0ULL)
+#define MMAP_LEVEL_OFFSET (1ULL << 30)
+#define MMAP_XRC_OFFSET   (2ULL << 30)
+
+#define WQE_TABLE_BYTES (sizeof(struct aligned_u32) * KERN_MAX_USER_THREADS * NUM_LEVEL * NUM_SCHED)
+#define LEVEL_TABLE_BYTES (sizeof(struct aligned_u32) * MAX_SRM_APPS * NUM_LEVEL * NUM_SCHED)
+
+struct user_table_info {
+    void *table_addr;
+    void *level_table_addr;
+    void *xrc_table_addr;
+    size_t level_table_size;
+    size_t table_size;
+    size_t xrc_table_size;
+    size_t xrc_qp_num_per_srm;
+};
+
+struct app_table_alloc_req {
+    __u32 app_id;
+    __u32 app_threads;
+    __u32 xrc_qp_num_per_srm;
+    __u32 flags;
+
+    __u64 wqe_table_offset;
+    __u64 level_table_offset;
+    __u64 xrc_table_offset;
+
+    __u64 wqe_table_span;
+    __u64 level_table_span;
+    __u64 xrc_table_span;
+};
+
+struct app_slot {
+    bool in_use;
+    u32 app_id;
+    u32 thread_base;
+    u32 thread_count;
+    struct file *owner;
+};
+
 static dev_t dev_num;
 static struct cdev bridge_cdev;
 static struct class *bridge_class;
 
-// IOCTL命令定义（确保与用户态一致）
-#define BRIDGE_IOCTL_MAGIC 'B'
-#define REG_TABLE_TO_MLX5 _IOW(BRIDGE_IOCTL_MAGIC, 0x01, struct user_table_info)
-#define NUM_USER_THREADS 17
+static struct aligned_u32 *kernel_wqe_table;
+static struct aligned_u32 *kernel_level_table;
+static struct xrc_table_entry *kernel_xrc_table;
+static size_t kernel_xrc_table_bytes;
 
-// struct idx_table_entry {
-//     uint32_t valid;
-//     uint32_t wqe_idx;
-//     uint32_t hash_table_idx;
-//   } __cacheline_aligned;  // 对齐到多少字节？
-  
-// struct hash_table_entry {
-// uint32_t idx_table_idx;
-// uint32_t valid;
-// uint8_t gid[16];
-// } __cacheline_aligned;
+static bool registered_to_mlx5;
+static u32 global_xrc_qp_num_per_srm;
 
-// 用户态传递的表信息结构
-struct user_table_info
+static DEFINE_MUTEX(table_lock);
+static bool thread_used[KERN_MAX_USER_THREADS];
+static struct app_slot app_slots[MAX_SRM_APPS];
+
+int mlx5_ib_register_external_table(void *table, size_t size, struct page **pages,
+                                    void *level_table, size_t level_size, struct page **level_pages,
+                                    void *xrc_table, size_t xrc_size, struct page **xrc_pages,
+                                    int xrc_qp_num_per_srm);
+
+static int find_free_app_slot(u32 wanted_app_id)
 {
-    void *table_addr;
-    void *level_table_addr;
-    void *xrc_table_addr;
+    int i;
 
-    size_t level_table_size;
-    size_t table_size;
-    size_t xrc_table_size;
+    if (wanted_app_id != SRM_AUTO_APP_ID) {
+        if (wanted_app_id >= MAX_SRM_APPS)
+            return -EINVAL;
+        if (app_slots[wanted_app_id].in_use)
+            return -EBUSY;
+        return wanted_app_id;
+    }
 
-    size_t xrc_qp_num_per_srm;
-};
+    for (i = 0; i < MAX_SRM_APPS; i++) {
+        if (!app_slots[i].in_use)
+            return i;
+    }
 
-// 全局变量：存储映射后的内核地址（供mlx5_ib访问）
-static void *kernel_table, *level_kernel_table, *xrc_kernel_table;
-static struct page **table_pages, **level_table_pages, **xrc_table_pages;
-static unsigned int nr_pages, level_nr_pages, xrc_nr_pages;
+    return -ENOSPC;
+}
 
-// 声明mlx5_ib模块的注册函数（假设mlx5_ib导出了该符号）
-// 实际需根据mlx5_ib源码确认函数原型，此处为示例
-int mlx5_ib_register_external_table(void *table, size_t size, struct page **pages, void *level_table, size_t level_size, struct page **level_pages,
-                                           void *xrc_table, size_t xrc_size, struct page **xrc_pages, int xrc_qp_num_per_srm);
+static int alloc_thread_range(u32 thread_count)
+{
+    u32 st, i;
 
-// IOCTL处理函数：核心逻辑实现
+    if (!thread_count || thread_count > KERN_MAX_USER_THREADS)
+        return -EINVAL;
+
+    for (st = 0; st + thread_count <= KERN_MAX_USER_THREADS; st++) {
+        bool ok = true;
+        for (i = st; i < st + thread_count; i++) {
+            if (thread_used[i]) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok)
+            continue;
+
+        for (i = st; i < st + thread_count; i++)
+            thread_used[i] = true;
+        return st;
+    }
+
+    return -ENOSPC;
+}
+
+static void free_thread_range(u32 st, u32 thread_count)
+{
+    u32 i;
+    if (st + thread_count > KERN_MAX_USER_THREADS)
+        return;
+    for (i = st; i < st + thread_count; i++)
+        thread_used[i] = false;
+}
+
+static int ensure_register_to_mlx5(u32 xrc_qp_num_per_srm)
+{
+    int ret;
+
+    if (registered_to_mlx5)
+        return 0;
+
+    if (!xrc_qp_num_per_srm || xrc_qp_num_per_srm > MAX_USER_XRC_QP_PER_SRM)
+        return -EINVAL;
+
+    global_xrc_qp_num_per_srm = xrc_qp_num_per_srm;
+    kernel_xrc_table_bytes = sizeof(struct xrc_table_entry) *
+                             KERN_MAX_USER_THREADS * NUM_LEVEL * NUM_SCHED *
+                             global_xrc_qp_num_per_srm;
+
+    ret = mlx5_ib_register_external_table(kernel_wqe_table, WQE_TABLE_BYTES, NULL,
+                                          kernel_level_table, LEVEL_TABLE_BYTES, NULL,
+                                          kernel_xrc_table, kernel_xrc_table_bytes, NULL,
+                                          global_xrc_qp_num_per_srm);
+    if (ret)
+        return ret;
+
+    registered_to_mlx5 = true;
+    pr_info("bridge: registered kernel tables to mlx5_ib, xrc_qp_num_per_srm=%u\n",
+            global_xrc_qp_num_per_srm);
+    return 0;
+}
+
+static void cleanup_slots_by_owner(struct file *file)
+{
+    int i;
+    for (i = 0; i < MAX_SRM_APPS; i++) {
+        struct app_slot *slot = &app_slots[i];
+        if (!slot->in_use || slot->owner != file)
+            continue;
+
+        free_thread_range(slot->thread_base, slot->thread_count);
+
+        memset(kernel_wqe_table + slot->thread_base * NUM_LEVEL * NUM_SCHED,
+               0,
+               sizeof(struct aligned_u32) * slot->thread_count * NUM_LEVEL * NUM_SCHED);
+        memset(kernel_level_table + slot->app_id * NUM_LEVEL * NUM_SCHED,
+               0,
+               sizeof(struct aligned_u32) * NUM_LEVEL * NUM_SCHED);
+        if (global_xrc_qp_num_per_srm) {
+            size_t off = (size_t)slot->thread_base * NUM_LEVEL * NUM_SCHED * global_xrc_qp_num_per_srm;
+            size_t len = (size_t)slot->thread_count * NUM_LEVEL * NUM_SCHED * global_xrc_qp_num_per_srm;
+            memset(kernel_xrc_table + off, 0, sizeof(struct xrc_table_entry) * len);
+        }
+
+        memset(slot, 0, sizeof(*slot));
+    }
+}
+
+static void cleanup_one_slot(int slot_id)
+{
+    struct app_slot *slot;
+    if (slot_id < 0 || slot_id >= MAX_SRM_APPS)
+        return;
+
+    slot = &app_slots[slot_id];
+    if (!slot->in_use)
+        return;
+
+    free_thread_range(slot->thread_base, slot->thread_count);
+
+    memset(kernel_wqe_table + slot->thread_base * NUM_LEVEL * NUM_SCHED,
+           0,
+           sizeof(struct aligned_u32) * slot->thread_count * NUM_LEVEL * NUM_SCHED);
+    memset(kernel_level_table + slot->app_id * NUM_LEVEL * NUM_SCHED,
+           0,
+           sizeof(struct aligned_u32) * NUM_LEVEL * NUM_SCHED);
+    if (global_xrc_qp_num_per_srm) {
+        size_t off = (size_t)slot->thread_base * NUM_LEVEL * NUM_SCHED * global_xrc_qp_num_per_srm;
+        size_t len = (size_t)slot->thread_count * NUM_LEVEL * NUM_SCHED * global_xrc_qp_num_per_srm;
+        memset(kernel_xrc_table + off, 0, sizeof(struct xrc_table_entry) * len);
+    }
+
+    memset(slot, 0, sizeof(*slot));
+}
+
 static long bridge_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-    struct user_table_info info;
-    int ret = -ENOTTY;
-    int i,j,k,l;
+    struct app_table_alloc_req req;
+    int app_slot, thread_base, ret;
 
-    // 验证命令合法性
     if (_IOC_TYPE(cmd) != BRIDGE_IOCTL_MAGIC)
         return -ENOTTY;
 
     if (cmd == REG_TABLE_TO_MLX5)
-    {
-        // 1. 从用户态拷贝表信息
-        if (copy_from_user(&info, (void __user *)arg, sizeof(info))){
-            pr_err("copy from user failed\n");
-            return -EFAULT;
-        }
-            
+        return -EOPNOTSUPP;
 
-        // // 2. 验证表大小（必须页对齐且非空）
-        // if (info.table_size == 0 || (info.table_size % PAGE_SIZE) != 0) {
-        //     pr_err("表大小必须为页对齐（当前页大小：%d字节）\n", PAGE_SIZE);
-        //     return -EINVAL;
-        // }
+    if (cmd != ALLOC_APP_TABLE)
+        return -ENOTTY;
 
-        if (info.table_size == 0)
-        {
-            pr_err("表大小为0\n");
-            return -EINVAL;
-        }
+    if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+        return -EFAULT;
 
-        // 3. 计算页数并分配物理页数组
-        nr_pages = (info.table_size + PAGE_SIZE - 1) / PAGE_SIZE;
-        table_pages = kcalloc(nr_pages, sizeof(struct page *), GFP_KERNEL);
-        if (!table_pages)
-        {
-            ret = -ENOMEM;
-            goto err;
-        }
+    if (!req.app_threads || req.app_threads > KERN_MAX_USER_THREADS)
+        return -EINVAL;
+    if (!req.xrc_qp_num_per_srm || req.xrc_qp_num_per_srm > MAX_USER_XRC_QP_PER_SRM)
+        return -EINVAL;
 
-        // 4. 锁定用户态内存并获取物理页（关键步骤）
-        ret = get_user_pages(
-            (unsigned long)info.table_addr, // 用户态虚拟地址
-            nr_pages,                       // 页数
-            FOLL_WRITE | FOLL_MLOCK,        // 可写+锁定内存不被换出
-            table_pages,                    // 输出物理页列表
-            NULL);
-        if (ret != nr_pages)
-        {
-            ret = ret < 0 ? ret : -EFAULT;
-            pr_err("get user pages fault for wqe table\n");
-            goto err;
-        }
+    mutex_lock(&table_lock);
 
-        // 5. 将物理页映射为内核连续虚拟地址
-        kernel_table = vmap(table_pages, nr_pages, VM_MAP, PAGE_KERNEL);
-        if (!kernel_table)
-        {
-            ret = -ENOMEM;
-            goto err;
-        }
+    ret = ensure_register_to_mlx5(req.xrc_qp_num_per_srm);
+    if (ret)
+        goto out_unlock;
 
-        // level table
-        level_nr_pages = (info.level_table_size + PAGE_SIZE - 1) / PAGE_SIZE;
-        level_table_pages = kcalloc(level_nr_pages, sizeof(struct page *), GFP_KERNEL);
-        if (!level_table_pages)
-        {
-            ret = -ENOMEM;
-            goto err;
-        }
-
-        ret = get_user_pages(
-            (unsigned long)info.level_table_addr, // 用户态虚拟地址
-            level_nr_pages,                       // 页数
-            FOLL_WRITE | FOLL_MLOCK,              // 可写+锁定内存不被换出
-            level_table_pages,                    // 输出物理页列表
-            NULL);
-        if (ret != level_nr_pages)
-        {
-            pr_err("get user pages fault for level table\n");
-            ret = ret < 0 ? ret : -EFAULT;
-            goto err;
-        }
-        level_kernel_table = vmap(level_table_pages, level_nr_pages, VM_MAP, PAGE_KERNEL);
-        if (!level_kernel_table)
-        {
-            ret = -ENOMEM;
-            goto err;
-        }
-
-        pr_info("用户态表映射成功：内核地址=%p,大小=%zu字节,0号元素：%d\n",
-                kernel_table, info.table_size, *(uint32_t *)kernel_table);
-
-        xrc_nr_pages = (info.xrc_table_size + PAGE_SIZE - 1) / PAGE_SIZE;
-        xrc_table_pages = kcalloc(xrc_nr_pages, sizeof(struct page *), GFP_KERNEL);
-        if(!xrc_table_pages){
-            ret = -ENOMEM;
-            pr_err("alloc xrc table pages failed\n");
-            goto err;
-        }
-        ret = get_user_pages(
-            (unsigned long)info.xrc_table_addr, // 用户态虚拟地址
-            xrc_nr_pages,                       // 页数
-            FOLL_WRITE | FOLL_MLOCK,              // 可写+锁定内存不被换出
-            xrc_table_pages,                    // 输出物理页列表
-            NULL);
-        if (ret != xrc_nr_pages){
-            pr_err("get user pages fault for xrc table\n");
-            ret = ret < 0 ? ret : -EFAULT;
-            goto err;
-        }
-        xrc_kernel_table = vmap(xrc_table_pages, xrc_nr_pages, VM_MAP, PAGE_KERNEL);
-        if(!xrc_kernel_table){
-            ret = -ENOMEM;
-            pr_err("vmap xrc table failed\n");
-            goto err;
-        }
-
-       
-
-        // 6. 将表传递给mlx5_ib模块
-        if (mlx5_ib_register_external_table)
-        {
-            ret = mlx5_ib_register_external_table(kernel_table, info.table_size, table_pages,
-                                                    level_kernel_table, info.level_table_size, level_table_pages,
-                                                    xrc_kernel_table, info.xrc_table_size, xrc_table_pages, (int)info.xrc_qp_num_per_srm);
-            if (ret)
-            {
-                pr_err("向mlx5_ib注册表失败：%d\n", ret);
-                goto err;
-            }
-            pr_info("表已成功传递给mlx5_ib模块\n");
-        }
-        else
-        {
-            pr_err("mlx5_ib未导出mlx5_ib_register_external_table函数\n");
-            ret = -ENOSYS;
-            goto err;
-        }
-        return 0;
+    if (req.xrc_qp_num_per_srm != global_xrc_qp_num_per_srm) {
+        ret = -EINVAL;
+        goto out_unlock;
     }
 
-err:
+    app_slot = find_free_app_slot(req.app_id);
+    if (app_slot < 0) {
+        ret = app_slot;
+        goto out_unlock;
+    }
+
+    thread_base = alloc_thread_range(req.app_threads);
+    if (thread_base < 0) {
+        ret = thread_base;
+        goto out_unlock;
+    }
+
+    app_slots[app_slot].in_use = true;
+    app_slots[app_slot].app_id = app_slot;
+    app_slots[app_slot].thread_base = thread_base;
+    app_slots[app_slot].thread_count = req.app_threads;
+    app_slots[app_slot].owner = file;
+
+    req.app_id = app_slot;
+    req.wqe_table_offset = (__u64)thread_base * NUM_LEVEL * NUM_SCHED * sizeof(struct aligned_u32);
+    req.level_table_offset = (__u64)app_slot * NUM_LEVEL * NUM_SCHED * sizeof(struct aligned_u32);
+    req.xrc_table_offset = (__u64)thread_base * NUM_LEVEL * NUM_SCHED *
+                           global_xrc_qp_num_per_srm * sizeof(struct xrc_table_entry);
+
+    req.wqe_table_span = (__u64)req.app_threads * NUM_LEVEL * NUM_SCHED * sizeof(struct aligned_u32);
+    req.level_table_span = (__u64)NUM_LEVEL * NUM_SCHED * sizeof(struct aligned_u32);
+    req.xrc_table_span = (__u64)req.app_threads * NUM_LEVEL * NUM_SCHED *
+                         global_xrc_qp_num_per_srm * sizeof(struct xrc_table_entry);
+
+    memset((void *)kernel_wqe_table + req.wqe_table_offset, 0, req.wqe_table_span);
+    memset((void *)kernel_level_table + req.level_table_offset, 0, req.level_table_span);
+    memset((void *)kernel_xrc_table + req.xrc_table_offset, 0, req.xrc_table_span);
+
+    if (copy_to_user((void __user *)arg, &req, sizeof(req))) {
+        cleanup_one_slot(app_slot);
+        ret = -EFAULT;
+        goto out_unlock;
+    }
+
+    pr_info("bridge: alloc app_id=%u threads=%u thread_base=%d\n",
+            req.app_id, req.app_threads, thread_base);
+    ret = 0;
+
+out_unlock:
+    mutex_unlock(&table_lock);
     return ret;
 }
 
-// 文件操作结构体（定义设备支持的操作）
+static int bridge_mmap(struct file *file, struct vm_area_struct *vma)
+{
+    unsigned long off = (unsigned long)vma->vm_pgoff << PAGE_SHIFT;
+    unsigned long map_size = vma->vm_end - vma->vm_start;
+    unsigned long map_limit;
+    int ret;
+    void *src;
+    size_t src_size;
+
+    // pr_info("bridge: mmap offset=0x%lx size=0x%lx pgoff=%lu\n",
+    //         off, map_size, vma->vm_pgoff);
+
+    if (off == MMAP_WQE_OFFSET) {
+        src = kernel_wqe_table;
+        src_size = WQE_TABLE_BYTES;
+    } else if (off == MMAP_LEVEL_OFFSET) {
+        src = kernel_level_table;
+        src_size = LEVEL_TABLE_BYTES;
+    } else if (off == MMAP_XRC_OFFSET) {
+        src = kernel_xrc_table;
+        src_size = sizeof(struct xrc_table_entry) *
+                   KERN_MAX_USER_THREADS * NUM_LEVEL * NUM_SCHED *
+                   MAX_USER_XRC_QP_PER_SRM;
+    } else {
+        pr_err("bridge: mmap invalid offset=0x%lx\n", off);
+        return -EINVAL;
+    }
+
+    map_limit = PAGE_ALIGN(src_size);
+    if (map_size > map_limit) {
+        pr_err("bridge: mmap size too large size=0x%lx limit=0x%lx src_size=0x%zx off=0x%lx\n",
+               map_size, map_limit, src_size, off);
+        return -EINVAL;
+    }
+
+    if (!src || !is_vmalloc_addr(src)) {
+        pr_err("bridge: mmap invalid src=%px off=0x%lx src_size=0x%zx\n",
+               src, off, src_size);
+        return -EINVAL;
+    }
+
+    vma->vm_flags |= VM_DONTDUMP | VM_DONTEXPAND | VM_DONTCOPY;
+    vma->vm_pgoff = 0;
+    ret = remap_vmalloc_range(vma, src, 0);
+    if (ret)
+        pr_err("bridge: remap_vmalloc_range failed ret=%d off=0x%lx size=0x%lx src=%px src_size=0x%zx\n",
+               ret, off, map_size, src, src_size);
+    return ret;
+}
+
+static int bridge_open(struct inode *inode, struct file *file)
+{
+    return 0;
+}
+
+static int bridge_release(struct inode *inode, struct file *file)
+{
+    mutex_lock(&table_lock);
+    cleanup_slots_by_owner(file);
+    mutex_unlock(&table_lock);
+    return 0;
+}
+
 static const struct file_operations bridge_fops = {
     .owner = THIS_MODULE,
-    .unlocked_ioctl = bridge_ioctl, // 处理64位ioctl
-    .compat_ioctl = bridge_ioctl,   // 处理32位兼容ioctl
-    .llseek = no_llseek,            // 禁止lseek
+    .open = bridge_open,
+    .release = bridge_release,
+    .mmap = bridge_mmap,
+    .unlocked_ioctl = bridge_ioctl,
+    .compat_ioctl = bridge_ioctl,
+    .llseek = no_llseek,
 };
 
-// 模块初始化：创建设备节点
 static int __init mlx5_table_bridge_init(void)
 {
     int ret;
 
-    // 1. 分配设备号
-    ret = alloc_chrdev_region(&dev_num, 0, 1, DEV_NAME);
-    if (ret)
-    {
-        pr_err("分配设备号失败（错误码：%d）\n", ret);
-        return ret;
+    kernel_wqe_table = vmalloc_user(WQE_TABLE_BYTES);
+    kernel_level_table = vmalloc_user(LEVEL_TABLE_BYTES);
+    kernel_xrc_table = vmalloc_user(sizeof(struct xrc_table_entry) *
+                                    KERN_MAX_USER_THREADS * NUM_LEVEL * NUM_SCHED *
+                                    MAX_USER_XRC_QP_PER_SRM);
+    if (!kernel_wqe_table || !kernel_level_table || !kernel_xrc_table) {
+        ret = -ENOMEM;
+        goto err_alloc;
     }
 
-    // 2. 初始化字符设备
+    memset(kernel_wqe_table, 0, WQE_TABLE_BYTES);
+    memset(kernel_level_table, 0, LEVEL_TABLE_BYTES);
+    memset(kernel_xrc_table, 0,
+           sizeof(struct xrc_table_entry) *
+           KERN_MAX_USER_THREADS * NUM_LEVEL * NUM_SCHED *
+           MAX_USER_XRC_QP_PER_SRM);
+
+    ret = alloc_chrdev_region(&dev_num, 0, 1, DEV_NAME);
+    if (ret)
+        goto err_alloc;
+
     cdev_init(&bridge_cdev, &bridge_fops);
     bridge_cdev.owner = THIS_MODULE;
 
-    // 3. 注册字符设备到内核
     ret = cdev_add(&bridge_cdev, dev_num, 1);
     if (ret)
-    {
-        pr_err("注册字符设备失败（错误码：%d）\n", ret);
-        unregister_chrdev_region(dev_num, 1);
-        return ret;
-    }
+        goto err_chrdev;
 
-    // 4. 创建设备类（用于自动生成/dev节点）
     bridge_class = class_create(THIS_MODULE, DEV_NAME);
-    if (IS_ERR(bridge_class))
-    {
+    if (IS_ERR(bridge_class)) {
         ret = PTR_ERR(bridge_class);
-        pr_err("创建设备类失败（错误码：%d）\n", ret);
-        cdev_del(&bridge_cdev);
-        unregister_chrdev_region(dev_num, 1);
-        return ret;
+        goto err_cdev;
     }
 
-    // 5. 创建设备节点（/dev/mlx5_table_bridge）
-    if (IS_ERR(device_create(bridge_class, NULL, dev_num, NULL, DEV_NAME)))
-    {
-        pr_err("创建设备节点失败\n");
-        class_destroy(bridge_class);
-        cdev_del(&bridge_cdev);
-        unregister_chrdev_region(dev_num, 1);
-        return -EFAULT;
+    if (IS_ERR(device_create(bridge_class, NULL, dev_num, NULL, DEV_NAME))) {
+        ret = -EFAULT;
+        goto err_class;
     }
 
-    pr_info("mlx5_table_bridge模块加载成功，设备节点：/dev/%s\n", DEV_NAME);
+    pr_info("mlx5_table_bridge loaded: /dev/%s\n", DEV_NAME);
     return 0;
+
+err_class:
+    class_destroy(bridge_class);
+err_cdev:
+    cdev_del(&bridge_cdev);
+err_chrdev:
+    unregister_chrdev_region(dev_num, 1);
+err_alloc:
+    vfree(kernel_wqe_table);
+    vfree(kernel_level_table);
+    vfree(kernel_xrc_table);
+    return ret;
 }
 
-// 模块退出：清理资源
 static void __exit mlx5_table_bridge_exit(void)
 {
-    // // 1. 解除内核映射并释放物理页
-    // if (kernel_table) {
-    //     vunmap(kernel_table);
-    //     put_user_pages(table_pages, nr_pages);
-    //     kfree(table_pages);
-    // }
-
-    // table由mlx5_ib模块管理，无需释放
-
-    // 2. 销毁设备节点和类
     device_destroy(bridge_class, dev_num);
     class_destroy(bridge_class);
-
-    // 3. 注销字符设备
     cdev_del(&bridge_cdev);
     unregister_chrdev_region(dev_num, 1);
 
-    pr_info("mlx5_table_bridge模块卸载成功\n");
+    vfree(kernel_wqe_table);
+    vfree(kernel_level_table);
+    vfree(kernel_xrc_table);
+
+    pr_info("mlx5_table_bridge unloaded\n");
 }
 
-// 模块入口/出口
 module_init(mlx5_table_bridge_init);
 module_exit(mlx5_table_bridge_exit);

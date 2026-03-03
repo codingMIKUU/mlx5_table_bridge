@@ -1419,8 +1419,6 @@ deps_/root/zxm/mlx5_table_bridge/mlx5_table_bridge.o := \
   include/rdma/ib_smi.h \
   include/uapi/rdma/rdma_user_cm.h \
   include/uapi/rdma/ib_user_sa.h \
-  include/uapi/rdma/mlx5-abi.h \
-  include/uapi/rdma/ib_user_ioctl_verbs.h \
 
 /root/zxm/mlx5_table_bridge/mlx5_table_bridge.o: $(deps_/root/zxm/mlx5_table_bridge/mlx5_table_bridge.o)
 
