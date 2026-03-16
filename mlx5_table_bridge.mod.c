@@ -44,13 +44,13 @@ __used __section(__versions) = {
 	{ 0x409bcb62, "mutex_unlock" },
 	{ 0xfb578fc5, "memset" },
 	{ 0x2ab7989d, "mutex_lock" },
+	{ 0xc5850110, "printk" },
 	{ 0xbc7b947a, "remap_vmalloc_range" },
 	{ 0x9cb986f2, "vmalloc_base" },
-	{ 0xc5850110, "printk" },
 	{ 0xbdfb6dbb, "__fentry__" },
 };
 
 MODULE_INFO(depends, "mlx5_ib");
 
 
-MODULE_INFO(srcversion, "5C392AC0DAE01CCF916018F");
+MODULE_INFO(srcversion, "581618CD94208E76196E98B");

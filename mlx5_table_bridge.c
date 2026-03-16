@@ -155,7 +155,7 @@ static int ensure_register_to_mlx5(u32 xrc_qp_num_per_srm)
     global_xrc_qp_num_per_srm = xrc_qp_num_per_srm;
     kernel_xrc_table_bytes = sizeof(struct xrc_table_entry) *
                              KERN_MAX_USER_THREADS * NUM_LEVEL * NUM_SCHED *
-                             global_xrc_qp_num_per_srm;
+                             MAX_USER_XRC_QP_PER_SRM;
 
     ret = mlx5_ib_register_external_table(kernel_wqe_table, WQE_TABLE_BYTES, NULL,
                                           kernel_level_table, LEVEL_TABLE_BYTES, NULL,
@@ -187,8 +187,8 @@ static void cleanup_slots_by_owner(struct file *file)
                0,
                sizeof(struct aligned_u32) * NUM_LEVEL * NUM_SCHED);
         if (global_xrc_qp_num_per_srm) {
-            size_t off = (size_t)slot->thread_base * NUM_LEVEL * NUM_SCHED * global_xrc_qp_num_per_srm;
-            size_t len = (size_t)slot->thread_count * NUM_LEVEL * NUM_SCHED * global_xrc_qp_num_per_srm;
+            size_t off = (size_t)slot->thread_base * NUM_LEVEL * NUM_SCHED * MAX_USER_XRC_QP_PER_SRM;
+            size_t len = (size_t)slot->thread_count * NUM_LEVEL * NUM_SCHED * MAX_USER_XRC_QP_PER_SRM;
             memset(kernel_xrc_table + off, 0, sizeof(struct xrc_table_entry) * len);
         }
 
@@ -215,8 +215,8 @@ static void cleanup_one_slot(int slot_id)
            0,
            sizeof(struct aligned_u32) * NUM_LEVEL * NUM_SCHED);
     if (global_xrc_qp_num_per_srm) {
-        size_t off = (size_t)slot->thread_base * NUM_LEVEL * NUM_SCHED * global_xrc_qp_num_per_srm;
-        size_t len = (size_t)slot->thread_count * NUM_LEVEL * NUM_SCHED * global_xrc_qp_num_per_srm;
+        size_t off = (size_t)slot->thread_base * NUM_LEVEL * NUM_SCHED * MAX_USER_XRC_QP_PER_SRM;
+        size_t len = (size_t)slot->thread_count * NUM_LEVEL * NUM_SCHED * MAX_USER_XRC_QP_PER_SRM;
         memset(kernel_xrc_table + off, 0, sizeof(struct xrc_table_entry) * len);
     }
 
@@ -278,12 +278,12 @@ static long bridge_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
     req.wqe_table_offset = (__u64)thread_base * NUM_LEVEL * NUM_SCHED * sizeof(struct aligned_u32);
     req.level_table_offset = (__u64)app_slot * NUM_LEVEL * NUM_SCHED * sizeof(struct aligned_u32);
     req.xrc_table_offset = (__u64)thread_base * NUM_LEVEL * NUM_SCHED *
-                           global_xrc_qp_num_per_srm * sizeof(struct xrc_table_entry);
+                           MAX_USER_XRC_QP_PER_SRM * sizeof(struct xrc_table_entry);
 
     req.wqe_table_span = (__u64)req.app_threads * NUM_LEVEL * NUM_SCHED * sizeof(struct aligned_u32);
     req.level_table_span = (__u64)NUM_LEVEL * NUM_SCHED * sizeof(struct aligned_u32);
     req.xrc_table_span = (__u64)req.app_threads * NUM_LEVEL * NUM_SCHED *
-                         global_xrc_qp_num_per_srm * sizeof(struct xrc_table_entry);
+                         MAX_USER_XRC_QP_PER_SRM * sizeof(struct xrc_table_entry);
 
     memset((void *)kernel_wqe_table + req.wqe_table_offset, 0, req.wqe_table_span);
     memset((void *)kernel_level_table + req.level_table_offset, 0, req.level_table_span);
